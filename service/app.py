@@ -5,16 +5,13 @@ from flask import Flask, jsonify
 
 app = Flask(__name__)
 
-APP_NAME = os.getenv("APP_NAME", "demo1")
-VERSION = os.getenv("VERSION", "1.0.0")
-
 
 @app.get("/")
 def index():
     return jsonify(
         {
-            "app": APP_NAME,
-            "version": VERSION,
+            "app": os.getenv("APP_NAME", "unknown"),
+            "version": os.getenv("VERSION", "unknown"),
             "pod": socket.gethostname(),
         }
     )
@@ -26,4 +23,4 @@ def healthz():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8080)   
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8080")))

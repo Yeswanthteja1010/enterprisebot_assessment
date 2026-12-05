@@ -1,0 +1,17 @@
+{
+  "name": "enterprisebot-assessment",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-22.04",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/kubectl-helm-minikube:1": {
+      "version": "1.31.0",
+      "helm": "3.16.2",
+      "minikube": "none"
+    }
+  },
+  "postCreateCommand": "curl -fsSLo /tmp/kind https://kind.sigs.k8s.io/dl/v0.24.0/kind-linux-amd64 && sudo install -m 0755 /tmp/kind /usr/local/bin/kind && kind version",
+  "hostRequirements": {
+    "cpus": 4,
+    "memory": "8gb"
+  }
+}

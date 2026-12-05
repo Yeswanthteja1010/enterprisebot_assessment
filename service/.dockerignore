@@ -1,0 +1,15 @@
+**/__pycache__
+**/*.pyc
+**/*.pyo
+.venv
+venv
+.env
+.env.*
+.git
+.gitignore
+.dockerignore
+Dockerfile
+*.md
+.pytest_cache
+.vscode
+.idea
