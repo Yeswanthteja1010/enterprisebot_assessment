@@ -1,0 +1,8 @@
+{{ include "demo.fullname" . }} is deployed with {{ .Values.replicaCount }} replica(s).
+
+Verify through the ingress:
+  curl -s -H "Host: {{ .Values.ingress.host }}" http://localhost/
+
+Or directly:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "demo.fullname" . }} 8080:{{ .Values.service.port }}
+  curl -s http://localhost:8080/
