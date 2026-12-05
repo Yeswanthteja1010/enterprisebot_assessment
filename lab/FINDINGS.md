@@ -1,17 +1,18 @@
 # Findings — Part 4 debug lab
 
-Recording: `lab/part4-session.log` (`script -q`). Defects are numbered in the order
-I found them; several were masked by the previous one. Each fix is its own commit.
+Session recording: `lab/part4-session.log`. I numbered the defects in the order I hit them.
+Most were hidden behind the previous one, so fixing one usually exposed the next. Each fix
+has its own commit.
 
-Final state: 7/11 `verify` checks green. Backend and gateway are verified working by a
-deterministic in-cluster probe (see "Observations"); the reporter is **not fully
-resolved** — see the last section.
+Where I ended up: `verify` shows 7/11. Backend and gateway do work. I checked them with my own
+probe pod (see "Other things I noticed"), but `verify`'s probe still reports them as failing.
+I didn't get the reporter working. What I tried is at the bottom.
 
 ---
 
-## Defect 1 — migrate Job uses `restartPolicy: Always`
+## Defect 1 — migrate Job had `restartPolicy: Always`
 
-**Symptom** — the chart did not install at all:
+**Symptom:** the chart wouldn't even install.
 
 ```
 $ ./scenario.sh up
@@ -19,22 +20,24 @@ Error: 1 error occurred:
         * Job.batch "migrate" is invalid: spec.template.spec.restartPolicy: Required value: valid values: "OnFailure", "Never"
 ```
 
-**Cause:** `templates/migrate-job.yaml` set `restartPolicy: Always`. A Job's pods must be
-able to terminate, so the API only accepts `Never` or `OnFailure`. The error says
-"Required value", but the field was present — it held the one value a Job rejects.
+**Cause:** `migrate-job.yaml` had `restartPolicy: Always`. Jobs need their pods to be able to
+finish, so only `Never` or `OnFailure` are allowed. The message says "Required value", which
+threw me for a second: the field was there, it just had the one value Jobs reject.
 
-**Fix:** `restartPolicy: Never`. Each retry becomes a new pod (bounded by
-`backoffLimit: 2`), so logs of failed attempts survive for `kubectl logs`. `OnFailure`
-would restart the container in place and make earlier attempts harder to inspect.
+**Fix:** changed it to `Never`. I picked `Never` over `OnFailure` because every retry gets a
+new pod, so the logs from failed attempts stick around. With `OnFailure` the container
+restarts in the same pod, and the earlier attempts are harder to look at. `backoffLimit: 2`
+still caps the retries.
 
-**How I found it:** read the helm error, then `cat templates/migrate-job.yaml` and
-`helm template ... -s templates/migrate-job.yaml` to confirm the rendered value.
+**How I found it:** the helm error named the field, so I opened the template and also
+rendered it with `helm template -s templates/migrate-job.yaml` to check what was actually
+sent.
 
 ---
 
-## Defect 2 — `runAsNonRoot: true` with an image whose user is non-numeric
+## Defect 2 — `runAsNonRoot: true`, but the image user is a name, not a UID
 
-**Symptom** — after the chart installed, every pod (and the Job) stuck:
+**Symptom:** once the chart installed, every pod (and the Job) was stuck:
 
 ```
 pod/backend-794fdd8bbd-k9l42   0/1   CreateContainerConfigError   0   14m
@@ -42,16 +45,16 @@ pod/backend-794fdd8bbd-k9l42   0/1   CreateContainerConfigError   0   14m
 Warning  Failed  pod/backend-794fdd8bbd-k9l42  Error: container has runAsNonRoot and image has non-numeric user (nonroot), cannot verify user is non-root
 ```
 
-**Cause:** the image declares `USER nonroot` (a name). The kubelet does not read the
-image's `/etc/passwd`, so with `runAsNonRoot: true` it cannot prove the user isn't UID 0
-and refuses to start the container.
+**Cause:** the image sets `USER nonroot`. The kubelet doesn't look inside the image's
+`/etc/passwd`, so it can't tell whether `nonroot` is UID 0, and with `runAsNonRoot: true` it
+refuses to start the container.
 
-**Fix:** keep `runAsNonRoot: true` and add `runAsUser: 65532` / `runAsGroup: 65532` to all
-six workloads. Removing `runAsNonRoot` would also "work", but it disables a guardrail to
-make a symptom go away.
+**Fix:** kept `runAsNonRoot: true` and added `runAsUser: 65532` and `runAsGroup: 65532` to all
+six workloads. Deleting `runAsNonRoot` would also have made the error go away, but that's
+switching off a security check to hide a symptom.
 
-**How I found it:** `kubectl get events` showed the message on every pod. The image has no
-shell, so I read the UID from the image itself instead of guessing:
+**How I found it:** the events showed the same message on every pod. The image has no shell,
+so instead of guessing the UID I pulled it out of the image:
 
 ```
 $ docker image inspect ... --format 'User={{.Config.User}} Entrypoint={{.Config.Entrypoint}}'
@@ -60,19 +63,19 @@ $ docker cp "$cid":/etc/passwd - | tar -xO
 nonroot:x:65532:65532:nonroot:/home/nonroot:/sbin/nologin
 ```
 
-**Side effect worth noting:** the next `up` failed with
+**Side effect:** the next `up` failed with
 `UPGRADE FAILED: cannot patch "migrate" with kind Job ... spec.template: ... field is immutable`.
-Job pod templates are immutable. The existing Job had never run
-(`{"active":1,"ready":0,...}`, no `succeeded`/`failed`), so I deleted it and let Helm
-recreate it from the fixed template. A fresh install (what the harness does) isn't
-affected. In production I'd make `migrate` a Helm hook with
-`helm.sh/hook-delete-policy: before-hook-creation` so upgrades replace it cleanly.
+You can't change a Job's pod template after it exists. I checked that the Job had never
+actually run (`{"active":1,"ready":0,...}`, no `succeeded` or `failed`), then deleted it so
+Helm would recreate it with the fixed spec. A fresh install, which is what the grader does,
+never hits this. For a real chart I'd turn `migrate` into a Helm hook with
+`helm.sh/hook-delete-policy: before-hook-creation` so upgrades just replace it.
 
 ---
 
-## Defect 3 — the app listens on 8081; the chart assumes 8080
+## Defect 3 — app listens on 8081, chart expects 8080
 
-**Symptom:** pods `Running` but `0/1`:
+**Symptom:** pods `Running` but never Ready:
 
 ```
 $ kubectl -n debug-lab logs backend-548575964-gzwdp
@@ -83,21 +86,21 @@ $ kubectl -n debug-lab describe pod backend-548575964-gzwdp
   Warning  Unhealthy ... Readiness probe failed: Get "http://10.244.0.17:8080/healthz": dial tcp 10.244.0.17:8080: connect: connection refused
 ```
 
-**Cause:** `values.yaml` says "Every workload serves plain HTTP on this port"
-(`common.port: 8080`), and the containerPort, probes and Service targetPorts all use it —
-but nothing told the process to listen there. "Connection refused" = nothing listening on
-that port, not a crashed process.
+**Cause:** `values.yaml` even says "Every workload serves plain HTTP on this port"
+(`common.port: 8080`), and the containerPort, probes and Services all use it. But nothing
+tells the process to listen on it. "Connection refused" meant the process was fine, just on
+another port.
 
-**Fix:** inject `PORT: {{ .Values.common.port }}` into every workload, so the listening
-port, probe and Service all come from one value. Changing everything to 8081 would rely on
-an image default and still break `backend:8080` that clients use.
+**Fix:** added `PORT: {{ .Values.common.port }}` to every workload, so the port the app
+listens on, the probe and the Service all come from one value. I didn't switch everything to
+8081: that relies on an image default, and clients call `backend:8080` anyway.
 
-**How I found it:** compared the port in the app's startup log with `describe pod`
-(Port + Readiness) and the probe event.
+**How I found it:** put the port from the startup log next to the port and readiness probe in
+`describe pod`.
 
 ---
 
-## Defect 4 — worker needs a writable cache under a read-only root filesystem
+## Defect 4 — worker can't write its cache (read-only root filesystem)
 
 **Symptom:**
 
@@ -107,21 +110,21 @@ $ kubectl -n debug-lab logs deploy/worker --previous
 FATAL: worker could not initialise its cache: mkdir /var/cache/app: read-only file system — the process needs a writable directory at /var/cache/app (mount a volume there, or set CACHE_DIR)
 ```
 
-**Cause:** `readOnlyRootFilesystem: true` (correct hardening) but the worker writes to
-`/var/cache/app` and no volume was mounted there.
+**Cause:** `readOnlyRootFilesystem: true` is good hardening, but the worker needs to write to
+`/var/cache/app` and nothing was mounted there.
 
-**Fix:** an `emptyDir` mounted at `/var/cache/app`, keeping the root filesystem read-only.
-It's a scratch cache with pod lifetime, so no persistence is needed. Turning off
-`readOnlyRootFilesystem` would also "work" but weakens every path, not just the one needed.
+**Fix:** mounted an `emptyDir` at `/var/cache/app` and kept the root filesystem read-only.
+It's a scratch cache that only needs to live as long as the pod. Turning off
+`readOnlyRootFilesystem` would have opened up the whole filesystem to fix one directory.
 
-**How I found it:** `logs --previous` on the crash-looping pod (the current container had
-already exited), confirmed with `describe pod` → `Last State: Terminated, Exit Code: 1`.
+**How I found it:** `logs --previous`, because the current container had already died. Then
+`describe pod` showed `Last State: Terminated, Exit Code: 1`.
 
 ---
 
-## Defect 5 — metrics requests more CPU than the namespace LimitRange allows
+## Defect 5 — metrics asks for more CPU than the LimitRange allows
 
-**Symptom:** no new metrics pod at all; the ReplicaSet couldn't create one:
+**Symptom:** no new metrics pod at all, only ReplicaSet errors:
 
 ```
 $ kubectl -n debug-lab get rs -l app=metrics
@@ -130,22 +133,21 @@ $ kubectl -n debug-lab describe rs metrics-54fbfd55
   Warning  FailedCreate  replicaset-controller  Error creating: pods "metrics-54fbfd55-s46zv" is forbidden: maximum cpu usage per Container is 1, but limit is 4
 ```
 
-**Cause:** `values.yaml` gave metrics `requests.cpu: "2"`, `limits.cpu: "4"`. The
-environment's LimitRange (`cluster-state/limits.yaml`, not modifiable) caps containers at
-1 CPU, so admission rejects the pod before it exists — which is why there are no pod
-events, only ReplicaSet events.
+**Cause:** metrics had `requests.cpu: "2"` and `limits.cpu: "4"`. The namespace LimitRange
+(`cluster-state/limits.yaml`, which I'm not allowed to touch) caps containers at 1 CPU. So the
+pod is rejected before it exists. That's why the pods had no events and the only errors were
+on the ReplicaSet.
 
-**Fix:** `50m` request / `200m` limit, the same profile as the other `api`-mode workloads
-running the same binary. The values were an outlier, not a sizing decision backed by
-anything I could find.
+**Fix:** `50m` request and `200m` limit, the same as the other `api`-mode workloads (same
+binary). The 2/4 values were the odd ones out, and nothing I found justified them.
 
-**How I found it:** `DESIRED 1 / CURRENT 0` on the ReplicaSet pointed at admission, not
-scheduling; `describe rs` showed the LimitRange rejection, and
+**How I found it:** `DESIRED 1 / CURRENT 0` told me the pod was being refused at creation, not
+failing to schedule. `describe rs` showed the reason, and
 `describe limitrange debug-lab-guardrails` showed the 1-CPU max.
 
 ---
 
-## Defect 6 — RoleBinding grants the reporter's Role to the wrong ServiceAccount
+## Defect 6 — RoleBinding points at the wrong ServiceAccount
 
 **Symptom:**
 
@@ -161,66 +163,66 @@ $ kubectl -n debug-lab logs reporter-6d86f74f87-g4bb7
 pod list failed: kubernetes API returned HTTP 403: ... User "system:serviceaccount:debug-lab:reporter" cannot list resource "pods" ...
 ```
 
-**Cause:** the Role (`pods: get, list`) was fine; the binding's subject was `default`, but
-the pod runs as `reporter`.
+**Cause:** the Role itself (`pods: get, list`) was fine. The binding just gave it to
+`default`, while the pod runs as `reporter`.
 
-**Fix:** subject name = `{{ .Values.reporter.serviceAccountName }}`, the same value the
-Deployment uses, so the two can't drift apart again. I did not add `watch`: the app's
-error was a 403 on `list`, and granting extra verbs without evidence is just widening
-permissions.
+**Fix:** set the subject name to `{{ .Values.reporter.serviceAccountName }}`, the same value
+the Deployment uses, so the two can't drift apart. I didn't add `watch`. The app's error was a
+403 on `list`, and adding verbs "just in case" is how permissions creep.
 
-**How I found it:** compared the pod's `serviceAccountName` with the RoleBinding subjects,
-and confirmed with `kubectl auth can-i list pods --as=system:serviceaccount:debug-lab:reporter`
-(`no` before, `yes` after).
+**How I found it:** compared the pod's `serviceAccountName` with the binding's subjects, then
+`kubectl auth can-i list pods --as=system:serviceaccount:debug-lab:reporter` said `no` before
+the fix and `yes` after.
 
 ---
 
-## Defect 7 — gateway points at the backend in the wrong namespace
+## Defect 7 — gateway looks for the backend in the `default` namespace
 
-**Symptom:** gateway `Running` but `0/1`, readiness returns 503:
+**Symptom:** gateway `Running` but not Ready, readiness returning 503:
 
 ```
 Warning  Unhealthy ... Readiness probe failed: HTTP probe failed with statuscode: 503
 ```
 
-**Cause:** `gateway.env.BACKEND_URL: "http://backend.default.svc:8080"`. There's no backend
-in `default`; it lives in the release namespace. The gateway's `/healthz` depends on its
-backend check, so it was never Ready.
+**Cause:** `BACKEND_URL: "http://backend.default.svc:8080"`. There's no backend in `default`;
+it's in the release namespace. The gateway's `/healthz` depends on reaching its backend, so it
+never went Ready.
 
-**Fix:** `BACKEND_URL: "http://backend:8080"` — the in-namespace short name works in
-whatever namespace the chart is installed into.
+**Fix:** `BACKEND_URL: "http://backend:8080"`. The short name resolves in whatever namespace
+the chart is installed into.
 
-**How I found it:** 503 (process up, reporting itself unhealthy) rather than connection
-refused; the gateway's env vs `kubectl get svc` showed the namespace mismatch. Verified
-afterwards with a probe pod:
+**How I found it:** a 503 (the process is up but reporting itself unhealthy) instead of
+connection refused pointed at a dependency. The env var plus `kubectl get svc` showed the
+namespace mismatch. Confirmed afterwards from a probe pod:
 
 ```
 PROBE_GATEWAY_BODY={"app":"gateway","backend":"ok","backend_url":"http://backend:8080","pod":"gateway-7cb875975c-shmxq","self":"ok","version":"2.0.0"}
 ```
 
-The brief says six defects; I fixed seven things. I'd group them however the authors
-intended — the list above is what I actually found.
+The brief says six defects and I changed seven things. I'm not sure how the authors grouped
+them; this is just what I found.
 
 ---
 
-## Observations (not chart defects)
+## Other things I noticed (not chart bugs)
 
-- **LimitRange race on first `up`:** `kubectl apply -f cluster-state/` created the namespace
-  and LimitRange in one call; the LimitRange failed with `namespaces "debug-lab" not found`.
-  Re-applying `cluster-state/` unmodified fixed it. If I hadn't noticed, my cluster would
-  have lacked the guardrail the harness applies, and Defect 5 would have been invisible.
-- **`verify` in-cluster checks lose output:** `kubectl run -i` printed
-  `If you don't see a command prompt...` and dropped the first lines of the probe script.
-  Re-running the same checks as a pod and reading `kubectl logs` gave deterministic results:
-  `PROBE_BACKEND=ok` and `"backend":"ok"`, while `verify` still reported both as FAIL.
-  `PROBE_DNS=fail` comes from busybox `nslookup` returning non-zero on NXDOMAIN for the
-  Codespace's extra search domain; `backend` itself resolved.
+- **LimitRange race on the first `up`.** `kubectl apply -f cluster-state/` created the
+  namespace and the LimitRange in one go, and the LimitRange failed with
+  `namespaces "debug-lab" not found`. Applying `cluster-state/` again (unchanged) fixed it. If
+  I'd missed that, my cluster wouldn't have had the guardrail, and I'd never have seen
+  Defect 5.
+- **`verify`'s in-cluster probe drops output.** `kubectl run -i` printed
+  `If you don't see a command prompt...` and lost the first lines of the probe. When I ran the
+  same checks as a normal pod and read `kubectl logs`, I got `PROBE_BACKEND=ok` and
+  `"backend":"ok"`, while `verify` still said FAIL for both. `PROBE_DNS=fail` is busybox
+  `nslookup` exiting non-zero because of an extra search domain in the Codespace; `backend`
+  itself resolved fine.
 
 ---
 
-## Not resolved — reporter still can't parse the pod list
+## Not fixed — the reporter still can't parse the pod list
 
-After Defect 6 the 403 is gone, but the reporter stays `0/1`:
+After fixing the RBAC the 403 went away, but the reporter stayed `0/1`:
 
 ```
 pod list failed: parse pod list: unexpected end of JSON input
@@ -229,26 +231,25 @@ $ curl -s -i localhost:18080/report      # via port-forward
 {"error":"parse pod list: unexpected end of JSON input","status":"unhealthy"}
 ```
 
-That Go error means it unmarshalled an empty or truncated body. What I ruled out, and how:
+In Go that error means it tried to parse an empty or cut-off body. Here's what I ruled out:
 
-| Hypothesis | Test | Result |
+| Idea | What I did | Result |
 |---|---|---|
-| RBAC still wrong | `auth can-i get/list` as SA reporter | `yes`/`yes` (watch: `no`, but a missing verb would be a 403, not a parse error) |
-| Stale pod from before the RBAC fix | `rollout restart`, read newest pod's logs | same error |
-| Response size | isolated namespace `reptest` with only rbac+reporter rendered from this chart (6.8 KB list) | same error |
-| Read-only root filesystem | patched to `false` in `reptest` | same error |
-| CPU/memory limits | raised to 1 CPU / 512Mi in `reptest` | **inconclusive** — `logs deploy/...` picked the old pod |
-| API returns something odd | replayed the app's request (`/api/v1/namespaces/debug-lab/pods?limit=100`) with a real token for SA reporter from a curl pod | `HTTP/2 200`, `application/json`, full 105 KB PodList |
-| Hidden configuration | `strings` on the extracted binary | only `APP_MODE` and `CACHE_DIR`; API URL is `https://kubernetes.default.svc` |
+| RBAC still wrong | `auth can-i get/list` as SA reporter | `yes`/`yes`. `watch` is `no`, but a missing verb would give a 403, not a parse error. |
+| Old pod from before the RBAC fix | `rollout restart`, read the newest pod's logs | same error |
+| Too many pods / response too big | ran just rbac+reporter from this chart in a scratch namespace `reptest` (6.8 KB list) | same error |
+| Read-only root filesystem | set it to `false` in `reptest` | same error |
+| CPU/memory limits | raised to 1 CPU / 512Mi in `reptest` | not conclusive: `logs deploy/...` showed me the old pod |
+| API sending something odd | ran the app's exact request (`/api/v1/namespaces/debug-lab/pods?limit=100`) with a real token for SA reporter from a curl pod | `HTTP/2 200`, `application/json`, full 105 KB PodList |
+| Some hidden setting | `strings` on the binary I copied out of the image | only `APP_MODE` and `CACHE_DIR`; API URL is `https://kubernetes.default.svc` |
 
-One notable difference: the API streams the list **without a `Content-Length`**, while the
-403 the reporter parsed correctly was a small response that had one. If the app sizes its
-read from `Content-Length`, a streamed response reads as 0 bytes. I have not proven this.
+The one difference I noticed: the API sends the list without a `Content-Length` header (it's
+streamed), while the 403 it parsed fine was small and had one. If the app sizes its read from
+`Content-Length`, a streamed response would read as 0 bytes. That's a guess I haven't proven.
 
-**What I'd do next:**
-1. Finish the inconclusive resource test properly (newest pod's logs, not `deploy/...`).
-2. Run the real binary against a fake TLS API server (`--network-alias kubernetes.default.svc`,
-   own CA mounted as the SA `ca.crt`) that logs request headers and serves the captured
-   PodList with and without `Content-Length`. That shows exactly what the app sends and
-   which response shape it can parse, and tells me whether the remaining fix lives in the
-   chart or is an image bug to report upstream.
+**What I'd try next:**
+1. Redo the resource test properly, reading the newest pod's logs.
+2. Run the binary against a small fake API server (TLS, `--network-alias kubernetes.default.svc`,
+   my own CA mounted as the SA `ca.crt`) that logs the request headers and serves the same
+   PodList with and without `Content-Length`. That would show what the app actually sends and
+   what it can parse, and whether the fix belongs in the chart or is a bug in the image.

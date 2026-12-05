@@ -5,24 +5,24 @@
 | 1. Service (Python/Flask + gunicorn) | `service/` |
 | 2. Helm chart | `chart/` |
 | 3. One-command setup | `setup.sh` |
-| 4. Debug lab | `lab/` (fixes in `lab/broken-chart/`, write-up in `lab/FINDINGS.md`, recording in `lab/part4-session.log`) |
+| 4. Debug lab | `lab/`: fixes in `broken-chart/`, notes in `FINDINGS.md`, recording in `part4-session.log` |
 | 5. Written question | `ANSWERS.md` |
 
-I developed and tested this in a GitHub Codespace (`.devcontainer/` installs Docker-in-Docker,
-kubectl 1.31, helm 3.16 and kind 0.24).
+My work laptop doesn't have Docker, kind or WSL, and its kubectl is 1.22. So I did everything
+in a GitHub Codespace. `.devcontainer/` sets up Docker-in-Docker, kubectl 1.31, helm 3.16 and
+kind 0.24.
 
-## Run it
+## Running it
 
 ```bash
-./setup.sh          # creates/reuses kind cluster "demo", installs ingress-nginx, builds+loads the image, installs release "demo" in ns "demo"
-./setup.sh          # second run is a no-op apart from `helm upgrade`; exits 0
+./setup.sh    # creates or reuses kind cluster "demo", installs ingress-nginx, builds and loads the image, installs release "demo" in namespace "demo"
+./setup.sh    # running it again is safe; exits 0
 ```
 
-`setup.sh` only talks to the `kind-demo` context (`--context` / `--kube-context` on every call),
-so it can't touch another cluster in your kubeconfig. `HTTP_PORT`/`HTTPS_PORT` override the host
-ports if 80/443 are taken.
+Every `kubectl`/`helm` call in the script uses the `kind-demo` context explicitly, so it can't
+hit some other cluster in your kubeconfig. If 80/443 are taken, set `HTTP_PORT`/`HTTPS_PORT`.
 
-## Verify
+## Checking it works
 
 ```bash
 # through the ingress
@@ -32,107 +32,104 @@ curl -s -H "Host: demo.local" http://localhost/
 curl -s -o /dev/null -w '%{http_code}\n' -H "Host: demo.local" http://localhost/healthz   # 200
 kubectl -n demo get deploy,pods,svc,ingress,cm
 
-# both replicas serve traffic ("pod" alternates)
+# both replicas answer (the "pod" field changes)
 for i in 1 2 3 4 5 6; do curl -s -H "Host: demo.local" http://localhost/; echo; done
 
-# config follows the ConfigMap without a restart (allow ~60s for the kubelet to sync)
+# patching the ConfigMap shows up without a restart (give it about a minute)
 kubectl -n demo patch configmap demo --type merge -p '{"data":{"APP_NAME":"patched"}}'
 for i in $(seq 1 12); do curl -s -H "Host: demo.local" http://localhost/; echo; sleep 10; done
 
-# chart follows overrides
+# the chart follows overrides
 helm template demo ./chart --set replicaCount=3 --set config.appName=foo | grep -E 'replicas:|APP_NAME'
 ```
 
-Debug lab:
+Lab:
 
 ```bash
 cd lab && ./scenario.sh up && ./scenario.sh verify
 ```
 
-## Design choices worth knowing
+## A few decisions
 
-- **Config reload.** `APP_NAME` and `VERSION` come from the ConfigMap in two ways: as env vars
-  (`envFrom`) and as files in `/etc/demo-config`. The app reads them on every request and
-  prefers the files when `CONFIG_DIR` is set. That's because env vars are fixed when the
-  container starts, while mounted ConfigMap files are refreshed by the kubelet. So a
-  `kubectl patch` on the ConfigMap shows up in `GET /` in about a minute with no restart, and
-  `docker run -e APP_NAME=...` still works. A `checksum/config` pod annotation makes
-  `helm upgrade --set config.*` roll the pods immediately.
-- **Image.** Multi-stage build on `python:3.12.6-slim-bookworm`, gunicorn with 2 workers, numeric
-  UID 10001. The UID has to be numeric because `runAsNonRoot` can't verify a user name (Defect 2
-  in the lab is exactly this). The pod runs with a read-only root filesystem, all capabilities
-  dropped, no privilege escalation and `seccompProfile: RuntimeDefault`. Gunicorn's `/tmp` is
-  an `emptyDir`.
-- **Idempotency.** `setup.sh` checks before creating the cluster, and otherwise uses
-  `kubectl apply` and `helm upgrade --install`. The image tag is a hash of `service/`, so a
-  re-run with unchanged code produces the same tag and no rollout, while changed code produces
-  a new tag and a rollout. I build with `--provenance=false` because the containerd image store
-  adds attestation manifests that some kind versions fail to load.
-- **Rollout.** `maxUnavailable: 0`, `maxSurge: 1`, so an update never drops below 2 Ready pods.
+- **Config changes without a restart.** Env vars are fixed when a container starts, so
+  patching the ConfigMap alone wouldn't change `GET /`. The chart passes the ConfigMap in as
+  env vars and also mounts it as files in `/etc/demo-config`. The app reads on every request
+  and prefers the files when `CONFIG_DIR` is set. The kubelet refreshes mounted ConfigMap
+  files, so a patch shows up in about a minute. `docker run -e APP_NAME=...` still works
+  because it falls back to the env vars. A `checksum/config` annotation makes
+  `helm upgrade --set config.*` roll the pods straight away.
+- **Image.** Multi-stage build on `python:3.12.6-slim-bookworm`, gunicorn with 2 workers,
+  running as UID 10001. It has to be a number: `runAsNonRoot` can't check a user name, which
+  is exactly lab defect 2. In the pod it also has a read-only root filesystem, no
+  capabilities, no privilege escalation and `RuntimeDefault` seccomp. `/tmp` is an `emptyDir`
+  for gunicorn.
+- **Re-running setup.** The script checks before creating the cluster, and uses
+  `kubectl apply` and `helm upgrade --install` for the rest. The image tag is a hash of
+  `service/`: if the code hasn't changed, the tag is the same and nothing rolls; if it has,
+  the pods roll. I build with `--provenance=false` because the Codespace's Docker (containerd
+  image store) adds attestation manifests that some kind versions can't load.
+- **Updates.** `maxUnavailable: 0` and `maxSurge: 1`, so an update never drops below 2 Ready
+  pods.
 
-## Resources — requests `50m` CPU / `96Mi`, limits `250m` CPU / `192Mi`
+## Resources: requests `50m` CPU / `96Mi`, limits `250m` CPU / `192Mi`
 
-- **Memory.** Gunicorn master plus 2 sync workers running Flask is roughly 35–45 MiB per
-  process, so about 100 MiB in total. The request (96Mi) is what the scheduler reserves for
-  that steady state. The limit is about 2x headroom, so normal growth doesn't get the pod
-  OOM-killed, while a leak still gets caught. Memory limits are what protect the node, so I
-  keep them.
-- **CPU.** The service is idle except for requests and probes, so 50m is enough to schedule
-  many replicas on a small node. The 250m limit allows short bursts. CPU limits throttle rather
-  than kill, so the risk of setting it too low is latency, not outages.
-- **These are estimates, not measurements.** kind has no metrics-server. The measurement I'd
-  base them on is per-container cgroup usage under load:
-  `kubectl -n demo exec <pod> -- cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak`,
-  plus a load test (e.g. `hey`) to see CPU usage and throttling.
+- **Memory.** A gunicorn master plus 2 sync workers running Flask is roughly 35–45 MiB each,
+  so around 100 MiB in total. The request covers that. The limit gives about 2x headroom, so
+  normal growth won't get it OOM-killed but a leak still gets caught. I always keep memory
+  limits, because they're what protects the node.
+- **CPU.** It's idle apart from requests and probes, so 50m is plenty and lets lots of
+  replicas fit on a small node. 250m allows short bursts. A CPU limit that's too low costs
+  latency (throttling), not outages.
+- **I haven't measured these.** kind has no metrics-server. To get real numbers I'd read the
+  cgroup files while load-testing with something like `hey`:
+  `kubectl -n demo exec <pod> -- cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak`.
 
-## What I deliberately skipped, and the risk
+## What I skipped, and the risk
 
 | Skipped | Risk |
 |---|---|
-| TLS on the Ingress | Traffic is plaintext. Fine for a local kind cluster, not anywhere else. |
-| Image pinned by tag, not digest | A re-pushed `3.12.6-slim-bookworm` tag changes the build silently. |
-| ingress-nginx `controller-v1.11.2` (pinned, EOL project) | Older than the fixes for the 2025 "IngressNightmare" admission-webhook CVEs (e.g. CVE-2025-1974). Acceptable on a throwaway local cluster; in a real one I'd upgrade first, then migrate off (see `ANSWERS.md`). |
-| PodDisruptionBudget, HPA, topology spread | A node drain can take both replicas at once; no scaling under load; on one kind node both replicas share a failure domain anyway. |
+| TLS on the Ingress | Plaintext traffic. OK on a local kind cluster, not anywhere else. |
+| Pinning the base image by digest | If the `3.12.6-slim-bookworm` tag gets re-pushed, the build changes without me knowing. |
+| ingress-nginx `controller-v1.11.2` (pinned; the project is EOL) | It's older than the fixes for the 2025 "IngressNightmare" admission-webhook CVEs (e.g. CVE-2025-1974). Fine for a throwaway local cluster. On a real one I'd upgrade first and then move off it (see `ANSWERS.md`). |
+| PodDisruptionBudget, HPA, topology spread | A node drain could take both replicas down together; no scaling under load. On one kind node they share a failure domain anyway. |
 | NetworkPolicy | Any pod in the cluster can reach the service. |
-| Measured resource numbers | Requests and limits may be off. See above. |
-| CI pipeline (optional bonus) | No automated lint, build or Trivy scan on push. |
-| Tests for `app.py` | Behaviour is only checked by the curl commands above. |
-| Lab: reporter not fully fixed | The `reporter` Deployment stays 0/1 and `/report` fails. Full evidence and next steps are in `lab/FINDINGS.md`. |
+| Measured resource numbers | The requests and limits might be wrong. See above. |
+| CI pipeline (bonus) | No automatic lint, build or Trivy scan on push. |
+| Tests for `app.py` | Only checked with the curl commands above. |
+| Lab reporter | Still 0/1 and `/report` fails. What I tried and what I'd do next is in `lab/FINDINGS.md`. |
 
-## What I'd change for production
+## For production I'd change
 
-- Push images to a registry, pinned by digest, signed, and scanned in CI (Trivy, failing on
-  HIGH/CRITICAL). Use an SBOM.
-- Deploy through GitOps (Argo CD / Flux) instead of a script, with per-environment values.
-- Add TLS via cert-manager, a PDB (`minAvailable: 1`), an HPA on CPU/RPS, topology spread
-  across zones, and a default-deny NetworkPolicy.
-- Add a startup probe, and a separate readiness check that exercises real dependencies.
-- Use resource numbers from real load tests, and VPA in recommend-only mode.
-- Use structured JSON logs, a `/metrics` endpoint, and dashboards and alerts on SLOs.
+- Push to a registry, pin by digest, sign the image and scan it in CI (Trivy, failing on
+  HIGH/CRITICAL).
+- Deploy with GitOps (Argo CD or Flux) rather than a script, with values per environment.
+- Add TLS with cert-manager, a PDB (`minAvailable: 1`), an HPA, topology spread across zones,
+  and a default-deny NetworkPolicy.
+- Add a startup probe, and a readiness check that tests real dependencies.
+- Set resources from load tests, with VPA in recommend-only mode.
+- Use JSON logs, a `/metrics` endpoint, and SLO-based alerts.
 - Replace ingress-nginx with Gateway API (`ANSWERS.md`).
 
 ## How I used AI
 
-I used **Devin** (an AI coding agent, in Devin Desktop) throughout. It ran on my Windows
-laptop, while I ran everything in a GitHub Codespace and pasted output back to it.
+I used Devin (an AI coding agent) as a pair throughout. It ran on my laptop; I ran everything
+in the Codespace and pasted the output back to it.
 
-- **Understanding the brief.** It walked me through the requirements and the grading gates,
-  and pointed out that my laptop lacked Docker/kind/WSL and had kubectl 1.22. That's why I
-  moved to a Codespace.
-- **Parts 1–3.** It drafted the app changes, Dockerfile tweaks, chart and `setup.sh`. I built
-  and ran everything myself, and the outputs in this README are from my cluster.
-- **Part 4.** It suggested which commands to run and helped me interpret the output. I ran
-  every command in the recorded session and made the fixes there. The reasoning for each
-  defect is in `FINDINGS.md`.
-- **Docs.** It drafted `FINDINGS.md`, `ANSWERS.md` and this README from my session output. I
-  reviewed and edited them.
+- It explained the brief and the grading checks, and noticed that my laptop couldn't run the
+  stack, which is why I moved to a Codespace.
+- For parts 1–3 it drafted the code, chart and `setup.sh`. I built, ran and tested all of it.
+  The outputs in this README are from my cluster.
+- For the lab it suggested commands and helped me read the output. I ran every command
+  myself in the recorded session and made the fixes there.
+- It drafted `FINDINGS.md`, `ANSWERS.md` and this README from my session output. I reviewed
+  and edited them.
 
-**What had to be corrected:**
+Things it got wrong that I had to fix or work around:
 - It used `--name t` for a test container, which Docker 29 rejects (names need at least
   2 characters).
-- A `kubectl describe rs $(... -o name)` command was wrong (it passed the type twice).
-- One `sed` range cut off the output I needed (`Mounts:`).
-- Several times `kubectl logs deploy/...` read an old pod during a rollout, which made one
-  reporter experiment inconclusive.
-- It proposed a "scratch file on read-only FS" hypothesis for the reporter that the binary's
-  strings disproved.
+- One `kubectl describe rs $(... -o name)` command passed the resource type twice and failed.
+- A `sed` range cut off the part of the output I needed.
+- A few times `kubectl logs deploy/...` showed an old pod in the middle of a rollout, which
+  made one reporter test inconclusive.
+- Its first idea for the reporter (a scratch file on the read-only filesystem) turned out to
+  be wrong once I looked at the strings in the binary.
